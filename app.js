@@ -253,11 +253,31 @@ async function loadEditAttachments(manutenzione){
 }
 
 /* ---------------- LOGICA SCADENZE / PROIEZIONE KM ---------------- */
+// Scadenze a data e/o km: vale la prima che arriva
+const KM_AVVISO_SCADENZA = 500;
+function statoScadenza(s, veicolo){
+  const gg = s.data ? daysBetween(todayISO(), s.data) : null;
+  const km = s.km && veicolo ? s.km - veicolo.kmAttuali : null;
+  // urgenza: tempo e km rapportati alle rispettive soglie di avviso
+  const uG = gg===null ? Infinity : gg / state.settings.scadenzaReminderDays;
+  const uK = km===null ? Infinity : km / KM_AVVISO_SCADENZA;
+  return { gg, km, perKm: uK < uG, urgenza: Math.min(uG, uK),
+    dovuta: (gg!==null && gg <= state.settings.scadenzaReminderDays) || (km!==null && km <= KM_AVVISO_SCADENZA) };
+}
+function scadenzeAttive(veicolo){
+  return state.cache.scadenze.filter(s => s.stato==='attiva')
+    .sort((a,b)=> statoScadenza(a,veicolo).urgenza - statoScadenza(b,veicolo).urgenza);
+}
+// Prossima scadenza a km, tra manutenzioni e scadenze attive
 function nextScadenzaKm(veicolo){
-  const items = state.cache.manutenzioni.filter(m => m.veicoloId===veicolo.id && m.prossimaScadenzaKm && m.prossimaScadenzaKm > veicolo.kmAttuali);
-  if(!items.length) return null;
-  items.sort((a,b)=> a.prossimaScadenzaKm - b.prossimaScadenzaKm);
-  return items[0];
+  const items = [
+    ...state.cache.manutenzioni.filter(m => m.veicoloId===veicolo.id && m.prossimaScadenzaKm && m.prossimaScadenzaKm > veicolo.kmAttuali)
+      .map(m => ({ da:m.km||0, a:m.prossimaScadenzaKm, label:categoriaLabel(m.categoria, m.categoriaCustom), data:null })),
+    ...state.cache.scadenze.filter(s => s.stato==='attiva' && s.km)
+      .map(s => ({ da: s.intervalloKm ? Math.max(0, s.km - s.intervalloKm) : (s.kmBase ?? 0), a:s.km, label:tipoScadenzaLabel(s.tipo), data:s.data })),
+  ];
+  items.sort((a,b)=> a.a - b.a);
+  return items[0] || null;
 }
 function kmReminderNeeded(veicolo){
   const d = daysBetween(veicolo.dataUltimoAggiornamentoKm, todayISO());
@@ -302,17 +322,18 @@ function bannerHTML(veicolo){
 }
 
 function scadenzeInScadenza(veicolo){
-  return state.cache.scadenze.filter(s => s.stato==='attiva' && daysBetween(todayISO(), s.data) <= state.settings.scadenzaReminderDays);
+  return scadenzeAttive(veicolo).filter(s => statoScadenza(s, veicolo).dovuta);
 }
 function scadenzaBannerHTML(veicolo){
   const key = 'scad_' + veicolo.id + '_' + todayISO();
   if(state.bannerDismissed[key]) return '';
   const due = scadenzeInScadenza(veicolo);
   if(!due.length) return '';
-  due.sort((a,b)=> new Date(a.data)-new Date(b.data));
   const first = due[0];
-  const gg = daysBetween(todayISO(), first.data);
-  const quando = gg < 0 ? `scaduta da ${Math.abs(gg)} giorni` : gg===0 ? 'scade oggi' : `tra ${gg} giorni`;
+  const { gg, km, perKm } = statoScadenza(first, veicolo);
+  const quando = perKm
+    ? (km < 0 ? `superata di ${fmtKm(-km)}` : km===0 ? 'raggiunta' : `tra ${fmtKm(km)}`)
+    : (gg < 0 ? `scaduta da ${Math.abs(gg)} giorni` : gg===0 ? 'scade oggi' : `tra ${gg} giorni`);
   const testo = due.length===1
     ? `<b>${tipoScadenzaLabel(first.tipo)}</b> ${quando}.`
     : `${due.length} scadenze da controllare, la più urgente: <b>${tipoScadenzaLabel(first.tipo)}</b> ${quando}.`;
@@ -381,15 +402,14 @@ function viewDashboard(){
   const v = currentVeicolo();
   if(!v) return '';
   const nextManut = nextScadenzaKm(v);
-  const kmRimanenti = nextManut ? Math.max(0, nextManut.prossimaScadenzaKm - v.kmAttuali) : null;
-  const maxRange = nextManut ? Math.max(1, nextManut.prossimaScadenzaKm - (nextManut.km||0)) : 1;
+  const kmRimanenti = nextManut ? Math.max(0, nextManut.a - v.kmAttuali) : null;
+  const maxRange = nextManut ? Math.max(1, nextManut.a - nextManut.da) : 1;
 
   const consumoKmL = consumoGlobale(state.cache.rifornimenti);
 
   const spese12 = speseUltimi12Mesi();
   const spesa12Mesi = spese12.reduce((t,x)=> t+x.costo, 0);
 
-  const prossimaScadenzaData = state.cache.scadenze.find(s=>s.stato==='attiva');
 
   const eventi = [
     ...state.cache.manutenzioni.map(m=>({_type:'manutenzioni', id:m.id, data:m.data, label: categoriaLabel(m.categoria, m.categoriaCustom), sub: fmtKm(m.km)})),
@@ -416,7 +436,7 @@ function viewDashboard(){
       const col = !nextManut ? 'var(--text-muted)' : pct>0.5 ? 'var(--ok)' : pct>0.2 ? 'var(--warn)' : 'var(--danger)';
       const bg = !nextManut ? 'var(--surface-2)' : pct>0.5 ? 'var(--ok-dim)' : pct>0.2 ? 'var(--warn-dim)' : 'var(--danger-dim)';
       const label = nextManut ? fmtKm(kmRimanenti).replace(' km','') : '—';
-      const sub = nextManut ? `km a ${categoriaLabel(nextManut.categoria, nextManut.categoriaCustom)}` : 'Nessuna scadenza km impostata';
+      const sub = nextManut ? `km a ${escapeHTML(nextManut.label)}${nextManut.data ? ` · oppure entro il ${fmtDate(nextManut.data)}` : ''}` : 'Nessuna scadenza km impostata';
       const d = daysBetween(v.dataUltimoAggiornamentoKm, todayISO());
       const kmTxt = d<=0 ? 'Km aggiornati oggi' : d===1 ? 'Km aggiornati ieri' : `Km aggiornati ${d} giorni fa`;
       return `<div class="card">
@@ -424,7 +444,7 @@ function viewDashboard(){
         <div class="big-num mono">${label}</div>
         <div class="muted" style="font-size:13px;margin-top:4px;">${sub}</div>
         <div class="bar"><div class="bar-fill" style="width:${Math.round((1-pct)*100)}%;background:${col};"></div></div>
-        ${nextManut ? `<div class="mono muted bar-scale"><span>${fmtKm(nextManut.km||0)}</span><span>${fmtKm(nextManut.prossimaScadenzaKm)}</span></div>` : ''}
+        ${nextManut ? `<div class="mono muted bar-scale"><span>${fmtKm(nextManut.da)}</span><span>${fmtKm(nextManut.a)}</span></div>` : ''}
         <button class="btn-soft" data-action="openKmUpdate" data-id="${v.id}">${ICONS.edit}<span class="mono">${kmTxt}</span></button>
         <button class="btn-soft" style="margin-top:8px;background:var(--ok-dim);color:var(--ok-text);" data-action="openForm" data-type="rifornimenti">${ICONS.gas}<span>Nuovo rifornimento</span></button>
       </div>`;
@@ -903,10 +923,13 @@ function statTile(icon,bg,col,lbl,val,sub,act){
 /* Le 4 statistiche della card principale (Km attuali, Anno, Consumo, Scadenza): usate in Dashboard e nella scheda veicolo */
 function veicoloStatTilesArray(v){
   const consumoKmL = consumoGlobale(state.cache.rifornimenti);
-  const prossima = state.cache.scadenze.find(s=>s.stato==='attiva');
-  const gScad = prossima ? daysBetween(todayISO(),prossima.data) : null;
-  const scadVal = gScad===null ? '—' : (gScad>30 ? Math.ceil(gScad/30)+' '+(Math.ceil(gScad/30)===1?'mese':'mesi') : gScad+' gg');
-  const scadSub = gScad===null ? 'Nessuna scadenza' : tipoScadenzaLabel(prossima.tipo);
+  const prossima = scadenzeAttive(v)[0];
+  let scadVal = '—', scadSub = 'Nessuna scadenza';
+  if(prossima){
+    const { gg, km, perKm } = statoScadenza(prossima, v);
+    scadVal = perKm ? (km > 0 ? fmtKm(km) : 'Scaduta') : (gg>30 ? Math.ceil(gg/30)+' '+(Math.ceil(gg/30)===1?'mese':'mesi') : gg+' gg');
+    scadSub = tipoScadenzaLabel(prossima.tipo);
+  }
   return [
     statTile(ICONS.dashboard,'var(--info-dim)','var(--info)','Km attuali',fmtKm(v.kmAttuali)),
     v.anno ? statTile(ICONS.calendar,'var(--accent-dim)','var(--accent)','Anno',escapeHTML(String(v.anno))) : '',
@@ -922,12 +945,14 @@ function categoriaLabel(cat, custom){
   const map = {olio:'Cambio olio', catena:'Catena', pastiglie:'Pastiglie freni', gomme:'Gomme', tagliando:'Tagliando', altro: custom || 'Altro'};
   return map[cat] || cat;
 }
+const mesiRicorrenza = s => s.ricorrenza==='annuale' ? 12 : s.ricorrenza==='biennale' ? 24 : (s.ricorrenzaMesi||12);
 function tipoScadenzaLabel(t){
   const map = {bollo:'Bollo', assicurazione:'Assicurazione', revisione:'Revisione', tagliando:'Tagliando', altro:'Altro'};
   return map[t] || t;
 }
 
 function dateGroupLabel(dataISO){
+  if(!dataISO) return 'In programma';
   const diff = daysBetween(dataISO, todayISO());
   if(diff < 0) return 'In programma';
   if(diff === 0) return 'Oggi';
@@ -960,7 +985,8 @@ function viewLog(){
   if(state.logFilter==='tutti' || state.logFilter==='rifornimenti'){
     items.push(...state.cache.rifornimenti.map(r=>({...r,_type:'rifornimenti'})));
   }
-  items.sort((a,b)=> new Date(b.data)-new Date(a.data));
+  const quandoOrd = x => x.data || (x.stato==='attiva' ? '9999-12-31' : '');
+  items.sort((a,b)=> quandoOrd(b).localeCompare(quandoOrd(a)));
 
   const groups = [];
   for(const it of items){
@@ -1019,7 +1045,7 @@ function logItemHTML(it){
     title=categoriaLabel(it.categoria,it.categoriaCustom); sub=`${fmtKm(it.km)}${it.costo?' · '+fmtEuro(it.costo):''}`;
   } else if(it._type==='scadenze'){
     icon=ICONS.calendar; iconBg='var(--warn-dim)'; iconColor='var(--warn)';
-    title=tipoScadenzaLabel(it.tipo); sub=(it.stato==='completata'?'Completata':'Attiva')+(it.costo?' · '+fmtEuro(it.costo):'');
+    title=tipoScadenzaLabel(it.tipo); sub=(it.stato==='completata'?'Completata':'Attiva')+(it.km?' · a '+fmtKm(it.km):'')+(it.costo?' · '+fmtEuro(it.costo):'');
   } else if(it._type==='problemi'){
     icon=ICONS.alert; iconBg='var(--danger-dim)'; iconColor='var(--danger)';
     title=it.sintomi; sub=it.stato==='risolto'?'Risolto':'Aperto';
@@ -1035,7 +1061,7 @@ function logItemHTML(it){
       <div class="log-title">${escapeHTML(title)}</div>
       <div class="log-sub">${escapeHTML(sub)}</div>
     </div>
-    <div class="log-meta">${fmtDate(it.data)}</div>
+    <div class="log-meta">${it.data ? fmtDate(it.data) : 'a km'}</div>
   </button>`;
 }
 
@@ -1412,17 +1438,21 @@ function scadenzaFormModal(payload){
           ${['bollo','assicurazione','revisione','tagliando','altro'].map(t=>`<option value="${t}" ${s?.tipo===t?'selected':''}>${tipoScadenzaLabel(t)}</option>`).join('')}
         </select>
       </div>
-      <div class="field"><label>Data</label><input name="data" type="date" value="${s?.data||presetDataDefault()}" required></div>
+      <div class="field"><label>Data (facoltativa se indichi i km)</label><input name="data" type="date" value="${s ? (s.data||'') : presetDataDefault()}"></div>
+      <div class="field"><label>Scadenza a km</label><input name="km" type="number" min="0" value="${s?.km??''}" placeholder="Km sul contachilometri"></div>
+      <div class="field"><label>Ripeti ogni (km)</label><input name="intervalloKm" type="number" min="1" value="${s?.intervalloKm??s?.intervalloKmSuggerito??''}" placeholder="Es. 10000"></div>
+      <div class="muted" style="font-size:12px;margin:-4px 0 14px;">Con data e km vale la prima che arriva.</div>
       <div class="field"><label>Ricorrenza</label>
         <select name="ricorrenza">
           <option value="nessuna" ${s?.ricorrenza==='nessuna'?'selected':''}>Nessuna</option>
           <option value="annuale" ${s?.ricorrenza==='annuale'?'selected':''}>Annuale</option>
           <option value="biennale" ${s?.ricorrenza==='biennale'?'selected':''}>Biennale</option>
+          ${s?.ricorrenza==='custom' ? `<option value="custom" selected>Ogni ${s.ricorrenzaMesi||12} mesi</option>` : ''}
         </select>
       </div>
       <div class="field"><label>Costo (€)</label><input name="costo" type="number" step="0.01" value="${s?.costo??''}" placeholder="Facoltativo"></div>
-      ${s ? `<div id="calStato">${calStatoHTML(s)}</div><a data-action="calendarioAggiunto" data-id="${s.id}" href="${googleCalendarLink({title:`${tipoScadenzaLabel(s.tipo)} - ${currentVeicolo()?.marca||''} ${currentVeicolo()?.modello||''}`.trim(), dateISO:s.data, details:'Promemoria da MyGarage', recurRule: s.ricorrenza==='annuale' ? 'RRULE:FREQ=YEARLY;INTERVAL=1' : s.ricorrenza==='biennale' ? 'RRULE:FREQ=YEARLY;INTERVAL=2' : null})}" target="_blank" rel="noopener" class="btn-soft" style="margin-top:${s.calendarAggiunto?'8':'14'}px;">${ICONS.calendar} ${s.calendarAggiunto?'Aggiungi di nuovo':'Aggiungi'} a Google Calendar${s.ricorrenza && s.ricorrenza!=='nessuna' ? ' (ricorrente)' : ''}</a>` : ''}
-      ${s && s.stato!=='completata' ? `<button type="button" class="btn-soft" style="margin-top:14px;background:var(--ok-dim);color:var(--ok);" data-action="completaScadenza" data-id="${s.id}">✓ Segna come completata${s.ricorrenza && s.ricorrenza!=='nessuna' ? ' e rinnova' : ''}</button>` : ''}
+      ${s?.data ? `<div id="calStato">${calStatoHTML(s)}</div><a data-action="calendarioAggiunto" data-id="${s.id}" href="${googleCalendarLink({title:`${tipoScadenzaLabel(s.tipo)} - ${currentVeicolo()?.marca||''} ${currentVeicolo()?.modello||''}`.trim(), dateISO:s.data, details:'Promemoria da MyGarage', recurRule: s.ricorrenza==='annuale' ? 'RRULE:FREQ=YEARLY;INTERVAL=1' : s.ricorrenza==='biennale' ? 'RRULE:FREQ=YEARLY;INTERVAL=2' : null})}" target="_blank" rel="noopener" class="btn-soft" style="margin-top:${s.calendarAggiunto?'8':'14'}px;">${ICONS.calendar} ${s.calendarAggiunto?'Aggiungi di nuovo':'Aggiungi'} a Google Calendar${s.ricorrenza && s.ricorrenza!=='nessuna' ? ' (ricorrente)' : ''}</a>` : ''}
+      ${s && s.stato!=='completata' ? `<button type="button" class="btn-soft" style="margin-top:14px;background:var(--ok-dim);color:var(--ok);" data-action="completaScadenza" data-id="${s.id}">✓ Segna come completata${(s.ricorrenza && s.ricorrenza!=='nessuna') || s.intervalloKm ? ' e rinnova' : ''}</button>` : ''}
       <div class="actions-footer">
         ${s?`<button type="button" class="btn btn-danger" data-action="deleteEntry" data-type="scadenze" data-id="${s.id}" aria-label="Elimina">${ICONS.trash}</button>`:''}
         <button type="submit" class="btn btn-primary btn-block" data-action="saveScadenza" data-id="${s?.id||''}">Salva</button>
@@ -1604,9 +1634,11 @@ async function actionSalvaProposte(){
   const accettate = (state.proposte||[]).filter(p=>p.accettata);
   for(const p of accettate){
     await dbPut('scadenze', {
-      id: uid(), veicoloId: v.id, tipo:'tagliando', data: todayISO(),
+      id: uid(), veicoloId: v.id, tipo:'tagliando',
+      data: p.intervalloMesi ? addMonths(todayISO(), p.intervalloMesi) : p.intervalloKm ? null : todayISO(),
+      km: p.intervalloKm ? v.kmAttuali + p.intervalloKm : null, intervalloKm: p.intervalloKm || null, kmBase: v.kmAttuali,
       ricorrenza: p.intervalloMesi ? 'custom' : 'nessuna', ricorrenzaMesi: p.intervalloMesi || null,
-      origine:'ai-vision', stato:'attiva', intervalloKmSuggerito: p.intervalloKm || null
+      origine:'ai-vision', stato:'attiva'
     });
   }
   state.proposte = null;
@@ -2332,16 +2364,23 @@ app.addEventListener('click', async (e) => {
   if(action==='completaScadenza'){
     const s = state.cache.scadenze.find(x=>x.id===id);
     if(!s) return;
+    const veicolo = state.veicoli.find(x=>x.id===s.veicoloId);
+    const perKm = !!(s.km || s.intervalloKm);
     s.stato = 'completata';
+    if(!s.data || perKm) s.data = todayISO(); // data effettiva di completamento
     await dbPut('scadenze', s);
     let rinnovata = false;
-    if(s.ricorrenza && s.ricorrenza!=='nessuna'){
-      const mesi = s.ricorrenza==='annuale' ? 12 : s.ricorrenza==='biennale' ? 24 : (s.ricorrenzaMesi||12);
+    const aMesi = s.ricorrenza && s.ricorrenza!=='nessuna';
+    if(aMesi || s.intervalloKm){
+      // con i km il nuovo ciclo parte da oggi, altrimenti dalla data precedente
+      const data = aMesi ? addMonths(perKm ? todayISO() : s.data, mesiRicorrenza(s)) : null;
+      const kmBase = veicolo?.kmAttuali ?? null;
       await dbPut('scadenze', {
-        id: uid(), veicoloId: s.veicoloId, tipo: s.tipo, data: addMonths(s.data, mesi),
-        ricorrenza: s.ricorrenza, ricorrenzaMesi: s.ricorrenzaMesi||null,
+        id: uid(), veicoloId: s.veicoloId, tipo: s.tipo, data,
+        ricorrenza: s.ricorrenza||'nessuna', ricorrenzaMesi: s.ricorrenzaMesi||null,
+        km: s.intervalloKm && kmBase!=null ? kmBase + s.intervalloKm : null, intervalloKm: s.intervalloKm||null, kmBase,
         origine: 'rinnovo-auto', stato: 'attiva',
-        calendarAggiunto: s.calendarAggiunto ? { data: addMonths(s.data, mesi), ricorrenza: s.ricorrenza } : null
+        calendarAggiunto: s.calendarAggiunto && !perKm ? { data, ricorrenza: s.ricorrenza } : null
       });
       rinnovata = true;
     }
@@ -2600,9 +2639,16 @@ app.addEventListener('submit', async (e) => {
       showSuccessToast("Manutenzione salvata");
     } else if(modalView==='scadenze'){
       const existing = existingId ? state.cache.scadenze.find(s=>s.id===existingId) : null;
+      const ricorrenza = fd.get('ricorrenza');
+      const intervalloKm = parseFloat(fd.get('intervalloKm')) || null;
+      const km = parseFloat(fd.get('km')) || (intervalloKm ? v.kmAttuali + intervalloKm : null);
+      let data = fd.get('data') || null;
+      if(!data && ricorrenza!=='nessuna') data = addMonths(todayISO(), mesiRicorrenza({ricorrenza, ricorrenzaMesi:existing?.ricorrenzaMesi}));
+      if(!data && !km){ showToast('Indica una data o i km'); return; }
       const obj = {
         id: existingId || uid(), veicoloId: v.id,
-        tipo: fd.get('tipo'), data: fd.get('data'), ricorrenza: fd.get('ricorrenza'),
+        tipo: fd.get('tipo'), data, ricorrenza, km, intervalloKm,
+        kmBase: km ? (existing && existing.km===km ? existing.kmBase ?? null : v.kmAttuali) : null,
         ricorrenzaMesi: existing?.ricorrenzaMesi ?? null,
         costo: fd.get('costo') ? parseFloat(fd.get('costo')) : null,
         origine: existing?.origine || 'manuale',
