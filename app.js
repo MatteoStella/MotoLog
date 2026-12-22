@@ -970,7 +970,11 @@ function viewLog(){
     else last.items.push(it);
   }
 
+  diarioItems = items;
+  queueMicrotask(filtraDiario);
   return `<div class="content diario">
+    <input type="search" id="diarioSearch" placeholder="Cerca nel diario" aria-label="Cerca nel diario" value="${escapeHTML(state.logQuery||'')}" style="margin-bottom:10px;">
+    <div class="card muted" id="diarioVuoto" style="display:none;text-align:center;padding:24px;">Nessun risultato</div>
     <div class="chip-row">
       ${filters.map(f=>`<button class="chip ${state.logFilter===f.id?'active':''}" data-action="setLogFilter" data-id="${f.id}">${f.label}</button>`).join('')}
     </div>
@@ -980,6 +984,32 @@ function viewLog(){
     `).join('') : `<div class="card muted" style="text-align:center;padding:24px;">Nessun elemento in questa categoria</div>`}
   </div>`;
 }
+
+let diarioItems = [];
+// Filtra senza ridisegnare, così la tastiera resta aperta
+function filtraDiario(){
+  const box = document.querySelector('.diario');
+  if(!box) return;
+  const parole = (state.logQuery||'').toLowerCase().split(/\s+/).filter(Boolean);
+  let trovati = 0;
+  box.querySelectorAll('.log-item').forEach((el,i)=>{
+    const campi = Object.entries(diarioItems[i]||{}).filter(([k,v])=>!/id$|^_|^data/i.test(k) && (typeof v==='string'||typeof v==='number')).map(([,v])=>v);
+    const testo = (el.textContent+' '+campi.join(' ')).toLowerCase();
+    const ok = parole.every(p=>testo.includes(p));
+    el.style.display = ok ? '' : 'none';
+    if(ok) trovati++;
+  });
+  box.querySelectorAll('.log-group').forEach(g=>{
+    const card = g.nextElementSibling;
+    const vis = [...card.querySelectorAll('.log-item')].some(el=>el.style.display!=='none');
+    g.style.display = card.style.display = vis ? '' : 'none';
+  });
+  const vuoto = document.getElementById('diarioVuoto');
+  vuoto.style.display = parole.length && diarioItems.length && !trovati ? '' : 'none';
+}
+document.addEventListener('input', e=>{
+  if(e.target.id==='diarioSearch'){ state.logQuery = e.target.value; filtraDiario(); }
+});
 
 function logItemHTML(it){
   let icon, iconBg, iconColor, title, sub, meta='';
