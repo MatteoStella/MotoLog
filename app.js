@@ -1705,6 +1705,106 @@ async function actionScansionaScadenza(file){
 /* ---------------- REPORT PDF ---------------- */
 function fmtEuroPDF(n){ return n==null ? "-" : n.toLocaleString('it-IT',{minimumFractionDigits:2,maximumFractionDigits:2}) + " EUR"; }
 
+// Grafici del report: stesse serie della modale Statistiche, ultimi 12 mesi
+function disegnaGraficiPDF({ page, newPage, y, fonts, rgb, margin, pageW }){
+  const H = 130, BLOCCO = H + 82, L = margin + 34, R = pageW - margin, W = R - L;
+  const grigio = rgb(0.4,0.4,0.42), griglia = rgb(0.86,0.86,0.86), nero = rgb(0.09,0.09,0.1);
+  const blu = rgb(0.18,0.5,1), verde = rgb(0.13,0.64,0.36), arancio = rgb(0.95,0.52,0.1);
+  const scrivi = (t, x, yy, size=8, color=grigio, font=fonts.regular) => page.drawText(t, {x, y:yy, size, font, color});
+  const larg = (t, size=8) => fonts.regular.widthOfTextAtSize(t, size);
+  const linea = (x1,y1,x2,y2,color,thickness=0.5,dashArray) => page.drawLine({start:{x:x1,y:y1}, end:{x:x2,y:y2}, color, thickness, dashArray});
+  const rett = (x,yy,width,height,color) => page.drawRectangle({x, y:yy, width, height, color});
+  const asseY = (v, label, yy) => { linea(L, yy, R, yy, griglia); const t = label(v); scrivi(t, L-6-larg(t), yy-3); };
+
+  function titolo(t, sotto){
+    if(y - BLOCCO < margin){ page = newPage(); y = page.getHeight() - margin; }
+    scrivi(t, margin, y, 11, nero, fonts.bold);
+    y -= 13; scrivi(sotto, margin, y);
+    y -= 14;
+  }
+  function vuoto(msg){ scrivi(msg, margin, y, 9); y -= 30; }
+  function legenda(voci){
+    let x = margin;
+    voci.forEach(([label, color, tipo]) => {
+      if(tipo === 'dash') linea(x, y+3, x+10, y+3, color, 1, [3,2]);
+      else if(tipo === 'ring') page.drawCircle({x:x+5, y:y+3, size:2.5, borderColor:color, borderWidth:0.8});
+      else rett(x+2, y, 6, 6, color);
+      scrivi(label, x+14, y);
+      x += 30 + larg(label);
+    });
+    y -= 30;
+  }
+  function linee(punti, o){
+    const ys = punti.flatMap(p => p.y2 != null ? [p.y, p.y2] : [p.y]).concat(o.media != null ? [o.media] : []);
+    const { step, min, top } = scalaLinee(Math.min(...ys), Math.max(...ys));
+    const base = y - H, yOf = v => base + ((v-min)/(top-min))*H;
+    for(let k=0; k<=Math.round((top-min)/step); k++){ const v = min + k*step; asseY(v, o.fmtY, yOf(v)); }
+    const ts = punti.map(p => Date.parse(p.data));
+    const t0 = Math.min(...ts), span = Math.max(...ts) - t0;
+    const xOf = t => span > 0 ? L + 8 + (W-16)*(t-t0)/span : L + W/2;
+    if(o.media != null) linea(L, yOf(o.media), R, yOf(o.media), grigio, 1, [4,3]);
+    punti.forEach((p,i) => {
+      const x = xOf(ts[i]);
+      if(i) linea(xOf(ts[i-1]), yOf(punti[i-1].y), x, yOf(p.y), o.color, 1.5);
+      if(p.y2 != null) page.drawCircle({x, y:yOf(p.y2), size:2.2, borderColor:grigio, borderWidth:0.7});
+      page.drawCircle({x, y:yOf(p.y), size:2.5, color:o.color});
+    });
+    const nLab = span > 0 ? 4 : 1;
+    for(let k=0; k<nLab; k++){
+      const t = nLab === 1 ? t0 : t0 + span*k/(nLab-1);
+      const lab = fmtDataBreve(new Date(t).toISOString().slice(0,10));
+      const x = xOf(t) - (nLab === 1 ? larg(lab)/2 : larg(lab)*k/(nLab-1));
+      scrivi(lab, x, base-12);
+    }
+    y = base - 28;
+  }
+
+  // 1) Spesa mensile
+  const { mesi, voci } = serieSpesaMensile(state.cache, 12);
+  const tot = mesi.reduce((s,m)=> s + m.carb + m.manut, 0);
+  titolo('Spesa mensile', `Ultimi 12 mesi${voci.length ? ` - totale ${fmtEuroPDF(tot)}, media ${fmtEuroPDF(tot/mesi.length)} al mese` : ''}`);
+  if(!voci.length) vuoto('Nessuna spesa registrata negli ultimi 12 mesi.');
+  else{
+    const { step, top } = scalaY(Math.max(...mesi.map(m => m.carb + m.manut)));
+    const base = y - H, slot = W/mesi.length, bw = slot*0.6;
+    for(let k=0; k<=Math.round(top/step); k++) asseY(k*step, fmtAsse, base + (k*step/top)*H);
+    mesi.forEach((m,i) => {
+      const x = L + slot*i + (slot-bw)/2, hC = (m.carb/top)*H, hM = (m.manut/top)*H;
+      if(hC > 0) rett(x, base, bw, hC, verde);
+      if(hM > 0) rett(x, base+hC, bw, hM, blu);
+      const [anno, mm] = m.key.split('-');
+      const lab = `${MESI_BREVI[+mm-1]} ${anno.slice(2)}`;
+      scrivi(lab, x + bw/2 - larg(lab,7)/2, base-12, 7);
+    });
+    y = base - 28;
+    legenda([['Carburante', verde], ['Manutenzione (incl. scadenze)', blu]]);
+  }
+
+  const rif = state.cache.rifornimenti;
+  const pochi = n => `Servono almeno ${MIN_RIFORNIMENTI_STATS} rifornimenti per questo grafico (presenti: ${n}).`;
+
+  // 2) Consumo
+  const cons = serieConsumo(rif, 12), globale = consumoGlobale(rif);
+  titolo('Consumo (km/l)', `Ultimi 12 mesi${globale != null ? ` - media globale ${fmtKmL(globale)} km/l` : ''}`);
+  if(cons.n < MIN_RIFORNIMENTI_STATS) vuoto(pochi(cons.n));
+  else if(!cons.punti.length) vuoto('Nessun dato di consumo negli ultimi 12 mesi.');
+  else{
+    linee(cons.punti.map(p => ({data:p.data, y:p.media, y2:p.valore})), { media:globale, color:verde, fmtY:fmtKmL });
+    legenda([['Media mobile (3 tratte)', verde], ['Singola tratta', grigio, 'ring'], ...(globale != null ? [['Media globale', grigio, 'dash']] : [])]);
+  }
+
+  // 3) Prezzo
+  const pr = seriePrezzo(rif, 12);
+  titolo('Prezzo carburante (EUR/l)', `Ultimi 12 mesi${pr.punti.length ? ` - media ${pr.media.toLocaleString('it-IT',{minimumFractionDigits:3,maximumFractionDigits:3})} EUR/l` : ''}`);
+  if(pr.n < MIN_RIFORNIMENTI_STATS) vuoto(pochi(pr.n));
+  else if(!pr.punti.length) vuoto('Nessun rifornimento con prezzo negli ultimi 12 mesi.');
+  else{
+    linee(pr.punti.map(p => ({data:p.data, y:p.valore})), { media:pr.media, color:arancio,
+      fmtY:v => v.toLocaleString('it-IT',{minimumFractionDigits:2,maximumFractionDigits:3}) });
+    legenda([['Prezzo al litro', arancio], ['Media del periodo', grigio, 'dash']]);
+  }
+}
+
 async function esportaReportPDF(veicoloId){
   const v = state.veicoli.find(x=>x.id===veicoloId);
   if(!v) return;
@@ -1815,6 +1915,9 @@ async function esportaReportPDF(veicoloId){
         lineBreak(8);
       }
     }
+
+    lineBreak(30);
+    disegnaGraficiPDF({ page, newPage:()=>{ newPage(); return page; }, y, rgb, margin:MARGIN, pageW:PAGE_W, fonts:{regular:fontRegular, bold:fontBold} });
 
     const pdfBytes = await doc.save();
     const blob = new Blob([pdfBytes], {type:'application/pdf'});
