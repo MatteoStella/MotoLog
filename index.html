@@ -351,8 +351,8 @@
   .ch-legend span{display:inline-flex;align-items:center;}
   /* ---- Splash di apertura (solo CSS, compatibile con la CSP) ---- */
   #splash{position:fixed;inset:0;z-index:9999;background:#121214;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none;animation:sp-out .4s ease 1.4s forwards;}
-  #splash img{width:200px;height:200px;animation:sp-ico .8s cubic-bezier(.4,0,.2,1) .1s both;}
-  #splash div{position:absolute;top:calc(50% + 118px);left:0;right:0;text-align:center;font-size:26px;font-weight:900;color:#fff;-webkit-text-stroke:1px currentColor;animation:sp-txt .6s ease .35s both;}
+  #splash img{position:relative;top:-8px;width:160px;height:160px;animation:sp-ico .8s cubic-bezier(.4,0,.2,1) .1s both;}
+  #splash div{position:absolute;top:calc(50% + 90px);left:0;right:0;text-align:center;font-size:26px;font-weight:900;color:#fff;-webkit-text-stroke:1px currentColor;animation:sp-txt .6s ease .35s both;}
   #splash span{color:#2f80ff;}
   @keyframes sp-ico{from{transform:rotate(0)}to{transform:rotate(360deg)}}
   @keyframes sp-txt{from{transform:translateY(14px);opacity:0}to{transform:none;opacity:1}}
