@@ -179,6 +179,7 @@ const state = {
   editAttachments: [],
   lightbox: null,
   manualeError: null,
+  ricercaManuale: null,
   calendarMonth: null,
   calendarSelectedDate: null,
   backupExcluded: new Set(),
@@ -1187,8 +1188,56 @@ function viewAIChat(v){
   `;
 }
 
+function nomeVeicolo(v){ return [v.marca, v.modello, v.anno].filter(Boolean).join(' '); }
+function linkGoogle(q){ return 'https://www.google.com/search?q=' + encodeURIComponent(q); }
+
+function viewCercaManuale(v){
+  const r = state.ricercaManuale?.veicoloId===v.id ? state.ricercaManuale : null;
+  const link = (url, testo)=>`<a class="btn-soft" style="text-decoration:none;margin-top:8px;" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">${escapeHTML(testo)}</a>`;
+  return `
+    <div class="card" style="margin-bottom:14px;">
+      <div class="sec-head"><div class="sec-ico">${ICONS.file}</div><h3>Cerca il manuale online</h3></div>
+      <button class="btn btn-primary btn-block" data-action="cercaManuale" ${state.busy?'disabled':''}>
+        ${state.busy && r?.inCorso ? `<div class="spinner"></div> Ricerca in corso...` : `Cerca manuale ${escapeHTML(nomeVeicolo(v))}`}
+      </button>
+      ${state.busy && r?.inCorso ? `<button class="btn-soft" style="margin-top:8px;" data-action="annullaAI">Annulla</button>` : ''}
+      ${r?.errore ? `<div class="muted" style="margin-top:10px;font-size:13px;color:var(--danger);">${escapeHTML(r.errore)}</div>` : ''}
+      ${r?.testo ? `<div style="margin-top:10px;font-size:13.5px;white-space:pre-wrap;">${escapeHTML(r.testo)}</div>` : ''}
+      ${(r?.fonti||[]).map(f=>link(f.url, 'Apri: ' + f.titolo)).join('')}
+      ${r && !r.inCorso ? (r.query.length ? r.query : []).map(q=>link(linkGoogle(q), 'Google: ' + q)).join('') : ''}
+      ${link(linkGoogle(nomeVeicolo(v) + ' manuale uso e manutenzione filetype:pdf'), 'Cerca i PDF su Google')}
+      <div class="muted" style="font-size:11.5px;margin-top:8px;">Controlla che modello e anno corrispondano, scarica il PDF e caricalo qui sotto.</div>
+    </div>`;
+}
+
+async function actionCercaManuale(){
+  const v = currentVeicolo();
+  if(!v || state.busy) return;
+  const r = { veicoloId: v.id, inCorso: true, testo: '', fonti: [], query: [], errore: null };
+  state.ricercaManuale = r;
+  state.busy = true; state.busyStatus = null; render();
+  try{
+    r.testo = await callGemini({
+      system: "Cerchi sul web il manuale di uso e manutenzione ufficiale di un veicolo, in PDF scaricabile gratis, preferendo il sito del costruttore e la lingua italiana. Rispondi in italiano, in massimo 4 righe, senza markdown e senza scrivere URL: di' cosa hai trovato, su quale sito, e per quale modello e anno. Se non trovi un PDF affidabile, dillo chiaramente.",
+      contents: [{ role:'user', parts:[{ text: `Trova il manuale PDF per: ${nomeVeicolo(v)}` }] }],
+      tools: [{ google_search: {} }],
+      onFonti: (g)=>{
+        const fonti = (g.groundingChunks||[]).map(c=>c.web).filter(w=>w?.uri?.startsWith('https://'));
+        if(fonti.length) r.fonti = fonti.slice(0,5).map(w=>({ url:w.uri, titolo:w.title||'fonte' }));
+        if(g.webSearchQueries?.length) r.query = g.webSearchQueries.slice(0,3);
+      },
+      timeoutMs: 60000
+    });
+  } catch(e){
+    r.errore = e.message || "Ricerca non riuscita. Riprova.";
+  } finally {
+    r.inCorso = false; state.busy = false; state.busyStatus = null; render();
+  }
+}
+
 function viewAIManuale(v){
   return `
+    ${viewCercaManuale(v)}
     <div class="card">
       <div class="sec-head"><div class="sec-ico">${ICONS.file}</div><h3>Manuale del veicolo</h3></div>
       ${state.cache.manuale ? `
@@ -1548,7 +1597,7 @@ function erroreGemini(status, msg){
   return err;
 }
 
-async function callGeminiOnce(model, body, key, { onText, timeoutMs }){
+async function callGeminiOnce(model, body, key, { onText, onFonti, timeoutMs }){
   const ctrl = new AbortController();
   aiAbort = ctrl;
   let scaduto = false, timer;
@@ -1575,6 +1624,7 @@ async function callGeminiOnce(model, body, key, { onText, timeoutMs }){
       if(data.error) throw erroreGemini(data.error.code, data.error.message);
       const c = data.candidates?.[0];
       if(c?.finishReason) fine = c.finishReason;
+      if(c?.groundingMetadata && onFonti) onFonti(c.groundingMetadata);
       const pezzo = (c?.content?.parts || []).filter(p=>!p.thought).map(p=>p.text||'').join('');
       if(pezzo){ testo += pezzo; if(onText) onText(testo); }
     };
@@ -1602,12 +1652,13 @@ async function callGeminiOnce(model, body, key, { onText, timeoutMs }){
   }
 }
 
-async function callGemini({ system, contents, maxOutputTokens=2048, onText, timeoutMs=30000 }){
+async function callGemini({ system, contents, maxOutputTokens=2048, onText, tools, onFonti, timeoutMs=30000 }){
   const key = state.settings.geminiApiKey;
   if(!key) throw new Error("Nessuna chiave Gemini configurata. Vai in Impostazioni per aggiungerla.");
   const body = { contents, generationConfig: { maxOutputTokens } };
   if(system) body.systemInstruction = { parts: [{ text: system }] };
-  const opts = { onText, timeoutMs };
+  if(tools) body.tools = tools;
+  const opts = { onText, onFonti, timeoutMs };
   try{
     return await callGeminiOnce(GEMINI_MODEL, body, key, opts);
   } catch(e){
@@ -2363,6 +2414,7 @@ app.addEventListener('click', async (e) => {
 
   if(action==='toggleProposta'){ state.proposte[id].accettata = !state.proposte[id].accettata; render(); return; }
   if(action==='salvaProposte'){ await actionSalvaProposte(); return; }
+  if(action==='cercaManuale'){ await actionCercaManuale(); return; }
   if(action==='analizzaManuale'){ await actionAnalizzaManuale(); return; }
   if(action==='sendChat'){ await actionSendChat(); return; }
   if(action==='retryChat'){ await runChat(); return; }

@@ -1,4 +1,4 @@
-const CACHE = 'motolog-v71';
+const CACHE = 'motolog-v72';
 const SHELL = ['./', './index.html', './app.js', './manifest.json', './icon-192-v3.png', './icon-512-v3.png', './icon-1024-v3.png'];
 
 self.addEventListener('install', (e) => {
