@@ -22,9 +22,9 @@
    ========================================================= */
 
 /* ---------------- CONFIG ---------------- */
-const GEMINI_MODEL = "gemini-flash-latest"; // alias ufficiale, punta sempre all'ultima versione stabile
-const GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"; // usato solo se il modello principale è sovraccarico
-function geminiURL(model){ return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`; }
+const GEMINI_MODEL = "gemini-3.5-flash-lite"; // modello leggero e rapido, nome fisso (niente alias)
+const GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite"; // usato solo se il principale dà errore server
+function geminiURL(model){ return `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`; }
 const DEFAULT_SETTINGS = { kmReminderDays: 10, scadenzaReminderDays: 14, includiAllegatiBackup: true, geminiApiKey: '', themeMode: 'dark', themeAccent: 'blu', ultimoBackup: null };
 
 const MODE_TOKENS = {
@@ -183,6 +183,7 @@ const state = {
   calendarSelectedDate: null,
   backupExcluded: new Set(),
   busyStatus: null,
+  streamText: null,
   chatError: null,
   toastAction: null,
   storagePersisted: null,
@@ -1174,7 +1175,9 @@ function viewAIChat(v){
       ${state.chatHistory.length===0 ? `<div class="muted" style="text-align:center;padding:30px 10px;font-size:13.5px;"><div class="sec-ico" style="margin:0 auto 12px;">${ICONS.spark}</div>Chiedimi consigli su rumori strani, spie accese, o problemi ricorrenti su ${escapeHTML(v.marca)} ${escapeHTML(v.modello)}. Uso lo storico problemi come contesto.</div>` : ''}
       ${state.chatHistory.map(m=>`<div class="msg ${m.role==='user'?'msg-user':'msg-ai'}">${escapeHTML(m.content)}</div>`).join('')}
       ${state.chatError && !state.busy ? `<div class="msg msg-ai" style="border:1px solid var(--danger);">Errore: ${escapeHTML(state.chatError)}<div style="margin-top:10px;"><button class="btn btn-primary" style="padding:8px 14px;font-size:13px;" data-action="retryChat">Riprova</button></div></div>` : ''}
-      ${state.busy ? `<div class="msg msg-ai" style="display:flex;align-items:center;gap:8px;"><div class="spinner"></div>${state.busyStatus ? `<span style="font-size:13px;">${escapeHTML(state.busyStatus)}</span>` : ''}</div>` : ''}
+      ${state.busy && state.streamText ? `<div class="msg msg-ai" id="aiStream">${escapeHTML(state.streamText)}</div>` : ''}
+      ${state.busy && !state.streamText ? `<div class="msg msg-ai" style="display:flex;align-items:center;gap:8px;"><div class="spinner"></div>${state.busyStatus ? `<span style="font-size:13px;">${escapeHTML(state.busyStatus)}</span>` : ''}</div>` : ''}
+      ${state.busy ? `<button class="btn-soft" data-action="annullaAI">Annulla</button>` : ''}
     </div>
     <div class="chat-input-row">
       <input type="text" id="chatInput" placeholder="Scrivi un messaggio..." ${state.busy?'disabled':''}>
@@ -1196,6 +1199,7 @@ function viewAIManuale(v){
         <button class="btn btn-primary btn-block" data-action="analizzaManuale" ${state.busy?'disabled':''}>
           ${state.busy ? `<div class="spinner"></div> ${escapeHTML(state.busyStatus || 'Analisi in corso...')}` : 'Analizza e proponi scadenze'}
         </button>
+        ${state.busy ? `<button class="btn-soft" style="margin-top:10px;" data-action="annullaAI">Annulla</button>` : ''}
         ${state.manualeError ? `
         <div class="banner" style="margin-top:12px;margin-bottom:0;">
           <div class="banner-icon">${ICONS.alert}</div>
@@ -1529,65 +1533,122 @@ function kmUpdateModal(veicoloId){
 }
 
 /* ---------------- AI (Gemini API — chiave personale dell'utente) ---------------- */
-const GEMINI_RETRY_DELAYS = [1500, 3000, 6000, 10000]; // backoff crescente sul modello principale
+let aiAbort = null; // richiesta AI in corso, per timeout e "Annulla"
 
 function setBusyStatus(msg){ state.busyStatus = msg; render(); }
 
-async function callGeminiOnce(model, body, key){
-  const res = await fetch(geminiURL(model), {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify(body)
-  });
-  const data = await res.json();
-  if(!res.ok){
-    const err = new Error(data?.error?.message || ("Errore API: " + res.status));
-    err.overload = res.status===503 || res.status===429;
-    throw err;
-  }
-  const parts = data.candidates?.[0]?.content?.parts || [];
-  return parts.map(p=>p.text||'').join('\n');
+function erroreGemini(status, msg){
+  let testo;
+  if(status===429) testo = "Quota gratuita Gemini esaurita. Attendi un minuto; se persiste, è finita la quota giornaliera.";
+  else if(status===401 || status===403 || /api key/i.test(msg||'')) testo = "Chiave Gemini non valida o non autorizzata. Controllala in Impostazioni.";
+  else if(status>=500) testo = "I server Gemini non rispondono al momento. Riprova tra poco.";
+  else testo = `Errore Gemini ${status}: ${msg||'richiesta rifiutata'}`;
+  const err = new Error(testo);
+  err.server = status>=500;
+  return err;
 }
 
-async function callGemini({ system, contents, maxOutputTokens=1024 }){
+async function callGeminiOnce(model, body, key, { onText, timeoutMs }){
+  const ctrl = new AbortController();
+  aiAbort = ctrl;
+  let scaduto = false, timer;
+  // il timeout riparte a ogni pezzo ricevuto: conta solo il silenzio
+  const riarma = ()=>{ clearTimeout(timer); timer = setTimeout(()=>{ scaduto = true; ctrl.abort(); }, timeoutMs); };
+  riarma();
+  try{
+    const res = await fetch(geminiURL(model), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify(body),
+      signal: ctrl.signal
+    });
+    if(!res.ok){
+      const data = await res.json().catch(()=>null);
+      throw erroreGemini(res.status, data?.error?.message);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '', testo = '', fine = null;
+    const leggi = (riga)=>{
+      if(!riga.startsWith('data:')) return;
+      const data = JSON.parse(riga.slice(5));
+      if(data.error) throw erroreGemini(data.error.code, data.error.message);
+      const c = data.candidates?.[0];
+      if(c?.finishReason) fine = c.finishReason;
+      const pezzo = (c?.content?.parts || []).filter(p=>!p.thought).map(p=>p.text||'').join('');
+      if(pezzo){ testo += pezzo; if(onText) onText(testo); }
+    };
+    for(;;){
+      const { value, done } = await reader.read();
+      if(done) break;
+      riarma();
+      buffer += decoder.decode(value, { stream:true });
+      const righe = buffer.split(/\r?\n/);
+      buffer = righe.pop();
+      righe.forEach(leggi);
+    }
+    leggi(buffer + decoder.decode());
+    if(!testo) throw new Error("Gemini ha risposto senza testo" + (fine ? ` (${fine})` : '') + ". Riprova.");
+    if(fine==='MAX_TOKENS' && onText){ testo += "\n[risposta troncata]"; onText(testo); }
+    return testo;
+  } catch(e){
+    if(scaduto) throw new Error("Gemini non ha risposto in tempo. Controlla la connessione e riprova.");
+    if(e.name==='AbortError') throw new Error("Richiesta annullata.");
+    if(e instanceof TypeError) throw new Error("Connessione a Gemini non riuscita. Controlla la rete.");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if(aiAbort===ctrl) aiAbort = null;
+  }
+}
+
+async function callGemini({ system, contents, maxOutputTokens=2048, onText, timeoutMs=30000 }){
   const key = state.settings.geminiApiKey;
   if(!key) throw new Error("Nessuna chiave Gemini configurata. Vai in Impostazioni per aggiungerla.");
   const body = { contents, generationConfig: { maxOutputTokens } };
   if(system) body.systemInstruction = { parts: [{ text: system }] };
-
-  // Tentativi sul modello principale, con attese crescenti
-  for(let i=0; i<=GEMINI_RETRY_DELAYS.length; i++){
-    try{
-      if(i>0) setBusyStatus(`Il modello è sovraccarico, nuovo tentativo (${i+1}/${GEMINI_RETRY_DELAYS.length+1})...`);
-      const text = await callGeminiOnce(GEMINI_MODEL, body, key);
-      state.busyStatus = null;
-      return text;
-    } catch(e){
-      if(!e.overload){ state.busyStatus = null; throw e; }
-      if(i < GEMINI_RETRY_DELAYS.length) await new Promise(r=>setTimeout(r, GEMINI_RETRY_DELAYS[i]));
-    }
-  }
-
-  // Modello principale esausto: prova un modello di riserva
-  setBusyStatus("Provo un modello alternativo...");
+  const opts = { onText, timeoutMs };
   try{
-    const text = await callGeminiOnce(GEMINI_FALLBACK_MODEL, body, key);
+    return await callGeminiOnce(GEMINI_MODEL, body, key, opts);
+  } catch(e){
+    if(!e.server) throw e;
+    setBusyStatus("Provo un modello alternativo...");
+    return await callGeminiOnce(GEMINI_FALLBACK_MODEL, body, key, opts);
+  } finally {
     state.busyStatus = null;
-    return text;
-  } catch(e2){
-    if(!e2.overload){ state.busyStatus = null; throw e2; }
-    setBusyStatus("Anche il modello alternativo è sovraccarico, ultimo tentativo...");
-    await new Promise(r=>setTimeout(r, 2500));
-    try{
-      const text = await callGeminiOnce(GEMINI_FALLBACK_MODEL, body, key);
-      state.busyStatus = null;
-      return text;
-    } catch(e3){
-      state.busyStatus = null;
-      throw new Error(`${e3.message} (Google, server sovraccarichi — riprova tra qualche minuto)`);
+  }
+}
+
+// Riduce le foto prima dell'invio: meno dati, risposta più rapida
+async function immagineRidotta(file, lato=1600){
+  try{
+    const img = await createImageBitmap(file);
+    const k = Math.min(1, lato / Math.max(img.width, img.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.width*k); c.height = Math.round(img.height*k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise(r=>c.toBlob(r, 'image/jpeg', 0.85));
+    return blob || file;
+  } catch(e){ return file; }
+}
+
+// render() riscrive la pagina: conserva quanto già scritto nel modulo aperto
+function leggiModulo(id){
+  const form = document.getElementById(id);
+  return form ? [...form.elements].filter(el=>el.name && el.type!=='file').map(el=>[el.name, el.type==='checkbox'||el.type==='radio' ? el.checked : el.value, el.value]) : [];
+}
+function scriviModulo(id, campi){
+  const form = document.getElementById(id);
+  if(!form) return;
+  for(const [name, val, raw] of campi){
+    for(const el of form.elements){
+      if(el.name!==name) continue;
+      if(el.type==='checkbox'||el.type==='radio'){ if(el.value===raw) el.checked = val; }
+      else el.value = val;
     }
   }
 }
+
 function extractJSON(text){
   const cleaned = text.replace(/```json|```/g,'').trim();
   try{
@@ -1618,7 +1679,8 @@ async function actionAnalizzaManuale(){
         { inlineData:{ mimeType:"application/pdf", data: base64 } },
         { text:`Veicolo: ${v.marca} ${v.modello} ${v.anno}. Estrai gli interventi di manutenzione periodica raccomandati.` }
       ]}],
-      maxOutputTokens: 2048
+      maxOutputTokens: 8192,
+      timeoutMs: 120000
     });
     const proposte = extractJSON(text).map(p=>({...p, accettata:true}));
     state.proposte = proposte;
@@ -1660,16 +1722,21 @@ function chatContents(){
 
 async function runChat(){
   const v = currentVeicolo();
-  state.chatError = null; state.busy = true; state.busyStatus = null; render();
+  state.chatError = null; state.streamText = null; state.busy = true; state.busyStatus = null; render();
   try{
     const problemiSummary = state.cache.problemi.map(p=>`- [${p.stato}] ${p.sintomi}${p.soluzione?' → risolto con: '+p.soluzione:''}`).join('\n') || 'Nessuno';
     const system = `Sei un meccanico esperto e assistente per motociclisti/automobilisti. Veicolo: ${v.marca} ${v.modello} ${v.anno} (${v.tipo}), km attuali ${v.kmAttuali}. Storico problemi:\n${problemiSummary}\nRispondi in italiano, in modo conciso e pratico.`;
-    const reply = await callGemini({ system, contents: chatContents() });
+    const reply = await callGemini({ system, contents: chatContents(), onText: (t)=>{
+      state.streamText = t;
+      const el = document.getElementById('aiStream');
+      if(el){ el.textContent = t; const sc = el.closest('.chat-scroll'); if(sc) sc.scrollTop = sc.scrollHeight; }
+      else render();
+    } });
     state.chatHistory.push({role:'model', content:reply});
   } catch(e){
     state.chatError = e.message || 'chiamata non riuscita';
   } finally {
-    state.busy = false; state.busyStatus = null; render();
+    state.busy = false; state.busyStatus = null; state.streamText = null; render();
     setTimeout(()=>{ const el=document.querySelector('.chat-scroll'); if(el) el.scrollTop = el.scrollHeight; }, 50);
   }
 }
@@ -1684,13 +1751,15 @@ async function actionSendChat(){
 }
 
 async function actionScansionaKm(file, veicoloId){
+  if(state.modal) state.modal.conserva = true;
   state.busy = true; state.busyStatus = null; render();
   try{
-    const base64 = await blobToBase64(file);
+    const foto = await immagineRidotta(file);
+    const base64 = await blobToBase64(foto);
     const text = await callGemini({
       system: "Leggi il valore numerico del contachilometri nell'immagine. Rispondi SOLO con il numero intero, nient'altro.",
       contents: [{ role:"user", parts:[
-        { inlineData:{ mimeType: file.type, data: base64 } },
+        { inlineData:{ mimeType: foto.type, data: base64 } },
         { text:"Qual e' il valore sul contachilometri?" }
       ]}]
     });
@@ -1710,13 +1779,15 @@ async function actionScansionaKm(file, veicoloId){
 }
 
 async function actionScansionaScadenza(file){
+  if(state.modal) state.modal.conserva = true;
   state.busy = true; state.busyStatus = null; render();
   try{
-    const base64 = await blobToBase64(file);
+    const foto = await immagineRidotta(file);
+    const base64 = await blobToBase64(foto);
     const text = await callGemini({
       system: "Estrai da questo documento (bollo, assicurazione, revisione...) tipo e data di scadenza. Rispondi SOLO con JSON: {\"tipo\":\"bollo|assicurazione|revisione|tagliando|altro\",\"data\":\"YYYY-MM-DD\"}",
       contents: [{ role:"user", parts:[
-        { inlineData:{ mimeType: file.type, data: base64 } },
+        { inlineData:{ mimeType: foto.type, data: base64 } },
         { text:"Estrai tipo e data di scadenza." }
       ]}]
     });
@@ -2295,6 +2366,7 @@ app.addEventListener('click', async (e) => {
   if(action==='analizzaManuale'){ await actionAnalizzaManuale(); return; }
   if(action==='sendChat'){ await actionSendChat(); return; }
   if(action==='retryChat'){ await runChat(); return; }
+  if(action==='annullaAI'){ aiAbort?.abort(); return; }
 
   if(action==='setPreferito'){
     const target = state.veicoli.find(x=>x.id===id);
@@ -2790,6 +2862,9 @@ function render(){
   }
   lastRenderedTab = state.tab;
 
+  // dopo una scansione AI, i campi del modulo aperto restano anche ai ridisegni successivi (es. toast)
+  const moduli = state.modal?.conserva ? ['entryForm','kmForm'].map(id=>[id, leggiModulo(id)]) : [];
+
   app.innerHTML = `
     ${headerHTML()}
     ${vehicleSwitcherHTML()}
@@ -2803,6 +2878,8 @@ function render(){
       <button class="icon-btn" style="position:absolute;top:24px;right:18px;background:rgba(5,9,18,.72);color:var(--text);border-color:var(--border);" data-action="closeLightbox" aria-label="Chiudi immagine">${ICONS.close}</button>
     </div>` : ''}
   `;
+
+  moduli.forEach(([id, campi])=>scriviModulo(id, campi));
 
   if(state.tab==='ai' && state.aiSubtab==='chat'){
     const scroll = document.querySelector('.chat-scroll');
