@@ -53,6 +53,7 @@
   button{font-family:inherit;cursor:pointer;color:inherit;}
   a{color:inherit;}
   input,select,textarea{font-family:inherit;font-size:16px;background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:var(--radius-sm);padding:11px 12px;width:100%;}
+  input.chiave{-webkit-text-security:disc;}
   input[type="checkbox"]{width:18px;height:18px;padding:0;flex-shrink:0;accent-color:var(--accent);}
   input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:1px;}
   label{display:block;font-size:13px;color:var(--text-muted);margin-bottom:6px;margin-top:14px;}
@@ -266,7 +267,7 @@
   .settings .checkbox{position:relative;width:28px;height:28px;border-radius:8px;}
   .settings .checkbox::after{content:'';position:absolute;inset:-8px;}
   .settings .checkbox .icon{width:16px;height:16px;}
-  .settings input[type="number"],.settings input[type="password"]{min-height:44px;border-radius:12px;}
+  .settings input[type="number"],.settings input.chiave{min-height:44px;border-radius:12px;}
   .step-n{width:24px;height:24px;border-radius:50%;background:var(--accent-dim);color:var(--accent);font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:center;flex-shrink:0;}
 
   /* ---- Restyle modali e form (push 1: struttura, campi, pulsanti) ---- */

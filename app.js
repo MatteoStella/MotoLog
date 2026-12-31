@@ -1180,7 +1180,7 @@ function viewAIChat(v){
       ${state.busy ? `<button class="btn-soft" data-action="annullaAI">Annulla</button>` : ''}
     </div>
     <div class="chat-input-row">
-      <input type="text" id="chatInput" placeholder="Scrivi un messaggio..." ${state.busy?'disabled':''}>
+      <input type="search" id="chatInput" name="messaggio" enterkeyhint="send" autocomplete="off" placeholder="Scrivi un messaggio..." ${state.busy?'disabled':''}>
       <button class="btn btn-primary" data-action="sendChat" aria-label="Invia" ${state.busy?'disabled':''}>${ICONS.send}</button>
     </div>
     <div class="muted" style="font-size:11.5px;text-align:center;margin-top:6px;">Richiede connessione internet</div>
@@ -1278,7 +1278,7 @@ function viewImpostazioni(){
           <div style="display:flex;gap:10px;align-items:flex-start;"><div class="mono step-n">4</div><div style="font-size:13.5px;">Incollala qui sotto e salva</div></div>
         </div>
         <form id="geminiKeyForm">
-          <input type="password" name="geminiApiKey" placeholder="AIzaSy..." autocomplete="off" required>
+          <input type="text" name="geminiApiKey" class="chiave" placeholder="AIzaSy..." autocomplete="off" autocapitalize="off" spellcheck="false" required>
           <button type="submit" class="btn btn-primary btn-block" style="margin-top:10px;">Salva chiave</button>
         </form>
       `}
@@ -2880,6 +2880,9 @@ function render(){
   `;
 
   moduli.forEach(([id, campi])=>scriviModulo(id, campi));
+
+  // niente suggerimenti di password, carte o indirizzi sopra la tastiera
+  app.querySelectorAll('input, textarea, form').forEach(el=>el.setAttribute('autocomplete','off'));
 
   if(state.tab==='ai' && state.aiSubtab==='chat'){
     const scroll = document.querySelector('.chat-scroll');
